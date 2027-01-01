@@ -1,0 +1,915 @@
+{
+  "name": "Spotify B2B Lead Qualification (AI -> CRM -> Email -> Slack)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "9d87ad6e-3099-4b12-a8c2-9181ba4c05c0",
+        "options": {}
+      },
+      "id": "8e4d897a-32d3-44ce-893f-b4059b8eb2ec",
+      "name": "Webhook - Lead Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -112,
+        128
+      ],
+      "webhookId": "9d87ad6e-3099-4b12-a8c2-9181ba4c05c0"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || $input.first().json;\nconst rawEmail = (body.email || '').toString().trim().toLowerCase();\nconst normalizedEmail = rawEmail.replace(/\\+[^@]*@/, '@');\nconst company = (body.company || 'Unknown Company').toString().trim();\nconst fullName = (body.full_name || body.name || 'There').toString().trim();\nconst enquiryText = (body.enquiry_text || body.message || '').toString().trim();\nconst sourceChannel = (body.source_channel || 'Website Form').toString().trim();\nconst estimatedBudget = Number(body.estimated_budget || 0);\n\nconst now = new Date();\nconst dateStamp = now.toISOString().slice(0, 10).replace(/-/g, '');\nconst randSuffix = Math.floor(1000 + Math.random() * 9000);\nconst enquiryId = `SP-${dateStamp}-${randSuffix}`;\n\nreturn {\n  json: {\n    enquiry_id: enquiryId,\n    timestamp: now.toISOString(),\n    source_channel: sourceChannel,\n    full_name: fullName,\n    email: normalizedEmail,\n    raw_email: rawEmail,\n    company: company,\n    enquiry_text: enquiryText,\n    estimated_budget: estimatedBudget\n  }\n};"
+      },
+      "id": "721d1fba-9485-4ca6-81f4-29bf76214851",
+      "name": "Normalize & Generate ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        112,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "list"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "You are an expert B2B Lead Qualification Agent for Spotify. Analyze the enquiry and return ONLY valid JSON with these exact keys: product_interest (one of: 'Spotify Advertising', 'Spotify for Artists / Labels', 'Spotify for Podcasters / Megaphone', 'Enterprise / API / Partnerships', 'Consumer Support / Misrouted'), urgency ('Low'|'Medium'|'High'|'Critical'), buying_intent ('Low'|'Medium'|'High'), lead_score (integer 1-100), score_reasoning (string), requires_human_approval (boolean: true if legal/press/PR/crisis/angry/discount/budget>=25000), sensitivity_reason (string), recommended_due_hours (number: 2, 8, 24, or 72), summary_one_line (string), draft_subject (string), draft_body (string under 150 words, warm Spotify-branded reply without promising pricing or contracts).",
+              "role": "system"
+            },
+            {
+              "content": "=Name: {{ $json.full_name }}\nCompany: {{ $json.company }}\nEmail: {{ $json.email }}\nEstimated Budget: ${{ $json.estimated_budget }}\nSource: {{ $json.source_channel }}\nEnquiry:\n{{ $json.enquiry_text }}"
+            }
+          ]
+        },
+        "jsonOutput": true,
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "id": "3bf453ee-55a4-4fb8-9e82-9abbd20adae1",
+      "name": "AI Agent - OpenAI",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.4,
+      "position": [
+        256,
+        64
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "openAiApi": {
+          "id": null,
+          "name": "",
+          "__aiGatewayManaged": true
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json;\nconst parsed = raw.message?.content ? (typeof raw.message.content === 'string' ? JSON.parse(raw.message.content) : raw.message.content) : raw;\nconst lead = $('Normalize & Generate ID').item.json;\n\nlet score = Math.round(Number(parsed.lead_score || 50));\nif (isNaN(score) || score < 1) score = 1;\nif (score > 100) score = 100;\n\nconst sensitiveKeywords = /(legal|lawsuit|copyright|press|media|journalist|refund|gdpr|breach|cancel)/i;\nconst isBudgetSensitive = Number(lead.estimated_budget || 0) >= 25000;\nconst hasSensitiveKeyword = sensitiveKeywords.test(lead.enquiry_text || '');\n\nconst requiresApproval = Boolean(parsed.requires_human_approval) || isBudgetSensitive || hasSensitiveKeyword;\nconst dueHours = Number(parsed.recommended_due_hours || (score >= 80 ? 2 : score >= 60 ? 8 : score >= 40 ? 24 : 72));\nconst dueDate = new Date(Date.now() + dueHours * 3600 * 1000).toISOString();\n\nlet sensitivityReason = parsed.sensitivity_reason || '';\nif (isBudgetSensitive && !sensitivityReason) sensitivityReason = 'Estimated budget >= $25,000 requires manager review.';\nif (hasSensitiveKeyword && !sensitivityReason) sensitivityReason = 'Contains sensitive legal/press/dispute keyword.';\n\nreturn {\n  json: {\n    ...lead,\n    product_interest: parsed.product_interest || 'Spotify Advertising',\n    urgency: parsed.urgency || 'Medium',\n    buying_intent: parsed.buying_intent || 'Medium',\n    lead_score: score,\n    score_reasoning: parsed.score_reasoning || '',\n    requires_human_approval: requiresApproval,\n    sensitivity_reason: sensitivityReason,\n    due_hours: dueHours,\n    follow_up_due: dueDate,\n    summary_one_line: parsed.summary_one_line || lead.enquiry_text.slice(0, 100),\n    draft_subject: parsed.draft_subject || 'Re: Your Spotify enquiry',\n    draft_body: parsed.draft_body || ''\n  }\n};"
+      },
+      "id": "1a328074-4123-4d43-9c0d-1d48f66490bf",
+      "name": "Score & Guardrails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        544,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "url",
+          "value": "=https://docs.google.com/spreadsheets/d/19vdJbM1Ww3etz9lukjlSkLimCOU3044AU26KF1UTHUE/edit?usp=drivesdk",
+          "__regex": "https:\\/\\/(?:drive|docs)\\.google\\.com(?:\\/.*|)\\/d\\/([0-9a-zA-Z\\-_]+)(?:\\/.*|)"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads_Master",
+          "mode": "name"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "=Email",
+              "lookupValue": "={{ $json.email }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "48e9f2d3-9664-49fe-b0f1-48db09bfaa5c",
+      "name": "Google CRM - Lookup Email",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        768,
+        128
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "Kb37p3q34PpB4pmd",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-dup",
+              "leftValue": "={{ $json.Enquiry_ID || '' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "746a037d-6b8e-4d00-b361-53a56d65b0a1",
+      "name": "If Duplicate in CRM?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        976,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "19vdJbM1Ww3etz9lukjlSkLimCOU3044AU26KF1UTHUE",
+          "mode": "list",
+          "cachedResultName": "Leads_Master",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/19vdJbM1Ww3etz9lukjlSkLimCOU3044AU26KF1UTHUE/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads_Master",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Email": "={{ $('Score & Guardrails').item.json.email }}",
+            "Duplicate_Count": "={{ Number($json.Duplicate_Count || 1) + 1 }}",
+            "Approval_Status": "Re-engaged",
+            "AI_Summary": "={{ ($json.AI_Summary || '') + ' | [Repeat]: ' + $('Score & Guardrails').item.json.summary_one_line }}"
+          },
+          "matchingColumns": [
+            "Email"
+          ],
+          "schema": [
+            {
+              "id": "Enquiry_ID",
+              "displayName": "Enquiry_ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Source_Channel",
+              "displayName": "Source_Channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Full_Name",
+              "displayName": "Full_Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Email",
+              "displayName": "Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Product_Interest",
+              "displayName": "Product_Interest",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Urgency",
+              "displayName": "Urgency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Buying_Intent",
+              "displayName": "Buying_Intent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Lead_Score",
+              "displayName": "Lead_Score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Duplicate_Count",
+              "displayName": "Duplicate_Count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Requires_Approval",
+              "displayName": "Requires_Approval",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Approval_Status",
+              "displayName": "Approval_Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Follow_Up_Due",
+              "displayName": "Follow_Up_Due",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "AI_Summary",
+              "displayName": "AI_Summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Draft_Subject",
+              "displayName": "Draft_Subject",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Draft_Body",
+              "displayName": "Draft_Body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "42e3d018-beee-457c-bd78-76d24d9fafa3",
+      "name": "Google CRM - Update Existing",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1184,
+        -80
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "Kb37p3q34PpB4pmd",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#spotify-sales-alerts",
+          "mode": "name"
+        },
+        "text": "=🔄 *Duplicate Lead Updated in CRM*\n*Company:* {{ $('Score & Guardrails').item.json.company }} ({{ $('Score & Guardrails').item.json.email }})\n*New Score:* {{ $('Score & Guardrails').item.json.lead_score }}/100\n*Summary:* {{ $('Score & Guardrails').item.json.summary_one_line }}",
+        "otherOptions": {}
+      },
+      "id": "6f918eb1-2855-4a01-993a-269cddc5ec7e",
+      "name": "Slack - Duplicate Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1424,
+        -80
+      ],
+      "webhookId": "422cfc71-aeb1-4b1b-a04a-1825d2983642",
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "ajlxHF6uPw1KfQlO",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "19vdJbM1Ww3etz9lukjlSkLimCOU3044AU26KF1UTHUE",
+          "mode": "list",
+          "cachedResultName": "Leads_Master",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/19vdJbM1Ww3etz9lukjlSkLimCOU3044AU26KF1UTHUE/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Leads_Master",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Enquiry_ID": "={{ $('Score & Guardrails').item.json.enquiry_id }}",
+            "Timestamp": "={{ $('Score & Guardrails').item.json.timestamp }}",
+            "Source_Channel": "={{ $('Score & Guardrails').item.json.source_channel }}",
+            "Full_Name": "={{ $('Score & Guardrails').item.json.full_name }}",
+            "Email": "={{ $('Score & Guardrails').item.json.email }}",
+            "Company": "={{ $('Score & Guardrails').item.json.company }}",
+            "Product_Interest": "={{ $('Score & Guardrails').item.json.product_interest }}",
+            "Urgency": "={{ $('Score & Guardrails').item.json.urgency }}",
+            "Buying_Intent": "={{ $('Score & Guardrails').item.json.buying_intent }}",
+            "Lead_Score": "={{ $('Score & Guardrails').item.json.lead_score }}",
+            "Duplicate_Count": 1,
+            "Requires_Approval": "={{ $('Score & Guardrails').item.json.requires_human_approval }}",
+            "Approval_Status": "={{ $('Score & Guardrails').item.json.requires_human_approval ? 'Pending Manager' : 'Auto-Approved' }}",
+            "Follow_Up_Due": "={{ $('Score & Guardrails').item.json.follow_up_due }}",
+            "AI_Summary": "={{ $('Score & Guardrails').item.json.summary_one_line }}",
+            "Draft_Subject": "={{ $('Score & Guardrails').item.json.draft_subject }}",
+            "Draft_Body": "={{ $('Score & Guardrails').item.json.draft_body }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Enquiry_ID",
+              "displayName": "Enquiry_ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Source_Channel",
+              "displayName": "Source_Channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Full_Name",
+              "displayName": "Full_Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Email",
+              "displayName": "Email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Product_Interest",
+              "displayName": "Product_Interest",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Urgency",
+              "displayName": "Urgency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Buying_Intent",
+              "displayName": "Buying_Intent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Lead_Score",
+              "displayName": "Lead_Score",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Duplicate_Count",
+              "displayName": "Duplicate_Count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Requires_Approval",
+              "displayName": "Requires_Approval",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Approval_Status",
+              "displayName": "Approval_Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Follow_Up_Due",
+              "displayName": "Follow_Up_Due",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "AI_Summary",
+              "displayName": "AI_Summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Draft_Subject",
+              "displayName": "Draft_Subject",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Draft_Body",
+              "displayName": "Draft_Body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "d4e0db1c-4230-4e17-980e-0d2ab6790029",
+      "name": "Google CRM - Save Lead",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1232,
+        288
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "Kb37p3q34PpB4pmd",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "cond-approval",
+              "leftValue": "={{ $('Score & Guardrails').item.json.requires_human_approval }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "20334c8b-f21d-41e7-82a4-05b2f9de8b16",
+      "name": "If Sensitive (Approval Gate)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1408,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "subject": "={{ $('Score & Guardrails').item.json.draft_subject }}",
+        "message": "={{ $('Score & Guardrails').item.json.draft_body }}",
+        "options": {
+          "sendTo": "={{ $('Score & Guardrails').item.json.email }}"
+        }
+      },
+      "id": "a6abd094-4ac7-46c1-93b3-9da94f2cea1a",
+      "name": "Email - Create Draft (Sensitive)",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1648,
+        160
+      ],
+      "webhookId": "e08a5be0-ea0b-4130-84ef-25b63048cc5f",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "nTRhsJHPQWzS6i2p",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $('Score & Guardrails').item.json.email }}",
+        "subject": "={{ $('Score & Guardrails').item.json.draft_subject }}",
+        "emailType": "text",
+        "message": "={{ $('Score & Guardrails').item.json.draft_body }}",
+        "options": {}
+      },
+      "id": "95d21548-74bf-4696-8242-ff16b98af876",
+      "name": "Email - Send Personalized Reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1648,
+        400
+      ],
+      "webhookId": "d676c904-3798-4f17-8eab-41aa2503d2b5",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "nTRhsJHPQWzS6i2p",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#spotify-manager-approvals",
+          "mode": "name"
+        },
+        "text": "=⚠️ *Sensitive Lead — Draft Saved for Approval*\n*ID:* `{{ $('Score & Guardrails').item.json.enquiry_id }}` | *Score:* {{ $('Score & Guardrails').item.json.lead_score }}/100\n*Company:* {{ $('Score & Guardrails').item.json.company }} ({{ $('Score & Guardrails').item.json.email }})\n*Segment:* {{ $('Score & Guardrails').item.json.product_interest }}\n*Reason:* {{ $('Score & Guardrails').item.json.sensitivity_reason }}\n*Subject:* {{ $('Score & Guardrails').item.json.draft_subject }}",
+        "otherOptions": {}
+      },
+      "id": "b5f700d6-8fcb-432a-870f-d4b832ebf7b8",
+      "name": "Slack - Approval Notice",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1888,
+        160
+      ],
+      "webhookId": "f2a97016-53f4-45e5-98c5-c941137eb89d",
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "ajlxHF6uPw1KfQlO",
+          "name": "Slack account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#spotify-sales-alerts",
+          "mode": "name"
+        },
+        "text": "=✅ *Personalized Reply Sent & Lead Logged*\n*ID:* `{{ $('Score & Guardrails').item.json.enquiry_id }}` | *Score:* {{ $('Score & Guardrails').item.json.lead_score }}/100 ({{ $('Score & Guardrails').item.json.urgency }})\n*Company:* {{ $('Score & Guardrails').item.json.company }} ({{ $('Score & Guardrails').item.json.email }})\n*Segment:* {{ $('Score & Guardrails').item.json.product_interest }}\n*Follow-up Due:* in {{ $('Score & Guardrails').item.json.due_hours }}h\n*Summary:* {{ $('Score & Guardrails').item.json.summary_one_line }}",
+        "otherOptions": {}
+      },
+      "id": "e534de94-080f-41bf-bc7d-7a01c6eade0f",
+      "name": "Slack - Sales Notification",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1888,
+        400
+      ],
+      "webhookId": "7f39ab07-823b-41b2-9c12-abe2522e514e",
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "ajlxHF6uPw1KfQlO",
+          "name": "Slack account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook - Lead Intake": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Generate ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Generate ID": {
+      "main": [
+        [
+          {
+            "node": "AI Agent - OpenAI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent - OpenAI": {
+      "main": [
+        [
+          {
+            "node": "Score & Guardrails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score & Guardrails": {
+      "main": [
+        [
+          {
+            "node": "Google CRM - Lookup Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google CRM - Lookup Email": {
+      "main": [
+        [
+          {
+            "node": "If Duplicate in CRM?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Duplicate in CRM?": {
+      "main": [
+        [
+          {
+            "node": "Google CRM - Update Existing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Google CRM - Save Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google CRM - Update Existing": {
+      "main": [
+        [
+          {
+            "node": "Slack - Duplicate Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google CRM - Save Lead": {
+      "main": [
+        [
+          {
+            "node": "If Sensitive (Approval Gate)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Sensitive (Approval Gate)?": {
+      "main": [
+        [
+          {
+            "node": "Email - Create Draft (Sensitive)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email - Send Personalized Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email - Create Draft (Sensitive)": {
+      "main": [
+        [
+          {
+            "node": "Slack - Approval Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email - Send Personalized Reply": {
+      "main": [
+        [
+          {
+            "node": "Slack - Sales Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "f3901094-667a-41e0-93a2-fd1e8a95ccda",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "1fc0341b79920d3dd7f60f691331fa3bcc3a7c364a988c3746bbed11d810d3cd"
+  },
+  "nodeGroups": [],
+  "id": "kHPqGtduf4w9s1JY",
+  "tags": []
+}
